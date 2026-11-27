@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
+# Lives only in xyOps (moved out of the CronMaster script library 2026-11-27). Runs on the CT 109 host (server group "hearth").
 """ics-feeds-sync: import read-only ICS feeds into Baikal calendars (owned by the `feeds` user) and share them
-read-only with family members. Stdlib only. Config: ics-feeds.json next to this script.
+read-only with family members. Stdlib only.
+xyOps: the config below is the data of the bucket "Calendar feeds" (key "config", password replaced by the Secret
+Vault variable BAIKAL_FEEDS_PASSWORD); each feed's state file (<feed>.json) is a file in the same bucket, fetched
+into the job dir at start and stored back when the job completes. Fields: feed (one id), mode (sync|remove).
+The workflow "Calendar feeds" runs work-alice every 15 min and the community feeds hourly.
 
 {
   "baikal_url": "http://dav.192-168-10-20.sslip.io/dav.php",
@@ -10,6 +15,10 @@ read-only with family members. Stdlib only. Config: ics-feeds.json next to this 
   "strip_alarms": true,
   "feeds": [
     {"id": "kids-practice", "label": "Kids practice", "url": "https://...ics", "color": "#F5A623"},
+    {"id": "springfield-events", "label": "Springfield events", "color": "#00897B", "days_back": 7, "days_ahead": 180,   # optional window
+     "sources": [{"label": "Discover Springfield", "url": "https://calendar.google.com/calendar/ical/.../public/basic.ics"}]},
+                                                      # days_back/days_ahead (feed- or source-level) drop events outside
+                                                      # today-back..today+ahead; recurring events are kept. Omit = import all.
     {"id": "local-government", "label": "Local government", "color": "#6D4C41",
      "share_with": ["principals/alice"],                      # optional: subset of the global share_with
      "sources": [ {"label": "Example County", "url": "https://...catID=14&feed=calendar"},
@@ -25,18 +34,17 @@ read-only with family members. Stdlib only. Config: ics-feeds.json next to this 
       # Event Calendar agenda view (used because city.example.org' own ICS export is broken server-side)
   ]
 }
-Run:  ics-feeds-sync.py              sync all feeds
-      ics-feeds-sync.py --feed ID    sync one feed (one CronMaster job per feed)
-      ics-feeds-sync.py --remove ID  delete a feed calendar (and its shares) that is no longer wanted
-      ics-feeds-sync.py --install-jobs   (re)write one CronMaster job per feed in root's crontab
-                                         (ids ics-feed-<id>, every 15 min, logged via cron-log-wrapper.sh)
+Run:  the xyOps event "Calendar feed sync" with fields feed=ID, mode=sync (or mode=remove + confirm to delete a feed
+      calendar and its shares that is no longer wanted).
 """
-import base64, hashlib, json, os, re, sqlite3, sys, time, urllib.request, urllib.error, urllib.parse, uuid
+import base64, gzip, hashlib, json, os, re, sqlite3, sys, time, urllib.request, urllib.error, urllib.parse, uuid
 from xml.etree import ElementTree as ET
+from datetime import date, timedelta
+from concurrent.futures import ThreadPoolExecutor
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-CFG = json.load(open(os.path.join(HERE, "ics-feeds.json")))
-STATE_DIR = os.path.join(HERE, ".ics-feeds-state"); os.makedirs(STATE_DIR, exist_ok=True)
+JOB = json.load(sys.stdin)   # xyOps job JSON; bucket data arrives in input.data
+CFG = dict(JOB["input"]["data"]["config"], password=os.environ["BAIKAL_FEEDS_PASSWORD"])
+STATE_DIR = os.getcwd()     # the job dir: state files come from / go back to the bucket
 BASE = CFG["baikal_url"].rstrip("/") + "/calendars/" + CFG["user"] + "/"
 AUTH = "Basic " + base64.b64encode(f'{CFG["user"]}:{CFG["password"]}'.encode()).decode()
 UA = "ics-feeds-sync/1.0 (+example.com)"
@@ -51,8 +59,12 @@ def dav(method, url, body=None, headers=None):
     except urllib.error.HTTPError as e: return e.code, e.read().decode(errors="replace")
 
 def fetch(url):
-    req = urllib.request.Request(url, headers={"User-Agent": UA})
-    with urllib.request.urlopen(req, timeout=60) as r: return r.read().decode("utf-8", errors="replace")
+    # gzip: the big Google feeds shrink ~4-7x (Discover Springfield 5.5 MB -> 1.5 MB); none of the sources send ETag/Last-Modified
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept-Encoding": "gzip"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        body = r.read()
+        if r.headers.get("Content-Encoding") == "gzip": body = gzip.decompress(body)
+        return body.decode("utf-8", errors="replace")
 
 def unfold(text):
     text = text.replace("\r\n", "\n").replace("\r", "\n")
@@ -263,15 +275,55 @@ def sources_of(feed):
     """A feed is either {"label","url"} or {"sources":[{"label","url"},...]} merged into one calendar."""
     return feed.get("sources") or [{"label": feed["label"], "url": feed["url"]}]
 
-def build_objects(feed, ics, label=None):
+def _dtstart_date(ev):
+    """date of DTSTART (DATE or DATE-TIME; time zone ignored, day precision is all the window needs)."""
+    l = prop(ev, "DTSTART")
+    if not l: return None
+    m = re.search(r":(\d{8})", l)
+    return date(int(m.group(1)[:4]), int(m.group(1)[4:6]), int(m.group(1)[6:8])) if m else None
+
+def in_window(ev, window):
+    """window = (days_back, days_ahead) or None. Recurring events are kept when they start before the window ends."""
+    if not window: return True
+    d = _dtstart_date(ev)
+    if d is None: return True
+    lo, hi = date.today() - timedelta(days=int(window[0])), date.today() + timedelta(days=int(window[1]))
+    if d > hi: return False
+    rr = prop(ev, "RRULE")
+    if rr:
+        # a series that already ended before the window is as stale as a single past event (and a fully-excluded
+        # one makes sabre/dav throw NoInstancesException on PUT)
+        m = re.search(r"UNTIL=(\d{8})", rr)
+        if m and date(int(m.group(1)[:4]), int(m.group(1)[4:6]), int(m.group(1)[6:8])) < lo: return False
+        return True
+    if prop(ev, "RDATE"): return True
+    return d >= lo
+
+def window_of(src, feed):
+    """Per-source days_back/days_ahead, falling back to the feed's; absent = import everything (old behaviour).
+    Big public Google calendars carry years of history, so window them (e.g. 7 back / 180 ahead)."""
+    for o in (src, feed):
+        if o and ("days_back" in o or "days_ahead" in o): return (o.get("days_back", 7), o.get("days_ahead", 365))
+    return None
+
+def build_objects(feed, ics, label=None, window=None, stable_uid=False):
+    """stable_uid: the source re-issues its UIDs (Example Senior Center renumbers every event once a day), so key events
+    by DTSTART+SUMMARY instead; otherwise each renumbering deletes and re-creates the whole calendar on every client."""
     label = label or feed["label"]
     lines = [l for l in unfold(ics).split("\n") if l]
     tz = blocks(lines, "VTIMEZONE")
     tzlines = [l for b in tz for l in b]
-    objs = {}
+    objs, seen_uids = {}, set()
     for ev in blocks(lines, "VEVENT"):
+        if not in_window(ev, window): continue
         if CFG.get("strip_alarms", True): ev = strip_component(ev, "VALARM")
         uidl = prop(ev, "UID"); uid = uidl.split(":", 1)[1] if uidl else hashlib.sha1("\n".join(ev).encode()).hexdigest()
+        if stable_uid:
+            key = "|".join(prop(ev, k) or "" for k in ("DTSTART", "SUMMARY", "RECURRENCE-ID"))
+            n = 0
+            while (uid := f"stable-{hashlib.sha1(f'{key}|{n}'.encode()).hexdigest()[:20]}@example.com") in seen_uids: n += 1
+            seen_uids.add(uid)
+            ev = [l for l in ev if l.split(":", 1)[0].split(";", 1)[0].upper() != "UID"]; ev.insert(1, "UID:" + uid)
         # Feeds (Google especially) set DTSTAMP to the download time, which would make every run look changed.
         # Replace it with something deterministic so unchanged events hash the same on every run.
         src = prop(ev, "LAST-MODIFIED") or prop(ev, "CREATED")
@@ -300,11 +352,15 @@ def sync(feed):
     statef = os.path.join(STATE_DIR, feed["id"] + ".json")
     state = json.load(open(statef)) if os.path.exists(statef) else {}
     objs, failed_sources = {}, []
-    for src in sources_of(feed):
+    srcs = sources_of(feed)
+    with ThreadPoolExecutor(max_workers=min(6, len(srcs))) as pool:   # download a feed's sources side by side
+        fetched = [pool.submit(fetch_source, src) for src in srcs]
+    for src, fut in zip(srcs, fetched):
         try:
-            ics = fetch_source(src)
+            ics = fut.result()
             if "BEGIN:VCALENDAR" not in ics: raise ValueError("not an ICS payload")
-            objs.update(build_objects(feed, ics, src["label"]))
+            objs.update(build_objects(feed, ics, src["label"], window=None if src.get("type") == "mealie-mealplan" else window_of(src, feed),
+                                      stable_uid=src.get("stable_uid", False)))
         except Exception as e:
             log(f"[{feed['id']}] source '{src['label']}' FAILED, keeping its existing events: {e}"); failed_sources.append(src["label"])
     if failed_sources and len(failed_sources) == len(sources_of(feed)): return False
@@ -345,7 +401,11 @@ def remove(fid):
     st, _ = dav("DELETE", url); log(f"removed {fid}: DELETE -> {st}")
     sf = os.path.join(STATE_DIR, fid + ".json"); os.path.exists(sf) and os.remove(sf)
 
-def install_jobs():
+def _install_jobs_unused():   # CronMaster leftover, kept only for reference; xyOps schedules feeds now
+    raise SystemExit("not used under xyOps")
+
+
+def _old_install_jobs():
     """One CronMaster job per feed. Blocks are '# id: ics-feed-<id>' + cron line; other jobs are left alone."""
     import subprocess
     cur = subprocess.run(["crontab", "-l"], capture_output=True, text=True).stdout.splitlines()
@@ -363,8 +423,13 @@ def install_jobs():
     print("\n".join(out))
 
 if __name__ == "__main__":
-    if len(sys.argv) == 2 and sys.argv[1] == "--install-jobs": install_jobs(); sys.exit(0)
-    if len(sys.argv) == 3 and sys.argv[1] == "--remove": remove(sys.argv[2]); sys.exit(0)
+    fid = (os.environ.get("feed") or "").strip()
+    if not fid: raise SystemExit("pick a feed")
+    print(json.dumps({"xy": 1, "files": [fid + ".json"]}), flush=True)   # this feed's state goes back to the bucket
+    if os.environ.get("mode") == "remove":
+        if os.environ.get("confirm") not in ("true", "1"): raise SystemExit("Not confirmed: tick \"I'm sure\" to remove the feed calendar.")
+        remove(fid); sys.exit(0)
+    sys.argv[1:] = ["--feed", fid]
     st, _ = dav("PROPFIND", BASE, headers={"Depth": "0"})
     if st not in (207, 200): raise SystemExit(f"cannot reach Baikal as {CFG['user']}: {st}")
     only = sys.argv[2] if len(sys.argv) == 3 and sys.argv[1] == "--feed" else None

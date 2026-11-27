@@ -22,7 +22,7 @@
    health check is starting and the request would fall through to the Runtipi dashboard.
 5. **Authentik** is consulted one of two ways: apps that speak OIDC (Immich, Nextcloud, Paperless, Mealie, Home
    Assistant, Vaultwarden, Actual, Wallos, Homebox, Proxmox) redirect to it; apps that do not (Navidrome, Baïkal,
-   Invidious, Homepage, CronMaster, OnlyOffice, Calibre-Web, the dashboard) sit behind Traefik forward auth to the
+   Invidious, Homepage, xyOps, OnlyOffice, Calibre-Web, the dashboard) sit behind Traefik forward auth to the
    embedded outpost, which also passes identity headers to the app.
 6. **The app** answers. Apps reach each other by container name on the Runtipi network; LAN host ports are published
    only where phones on the LAN need them (Immich, Home Assistant, Authentik).

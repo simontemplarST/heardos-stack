@@ -1,0 +1,21 @@
+{
+	"enabled": true,
+	"whitelist": ["172.29.0.2", "::ffff:172.29.0.2"],
+	"header_map": {
+		"username": "x-authentik-username",
+		"full_name": "x-authentik-name",
+		"email": "x-authentik-email",
+		"groups": "x-authentik-groups"
+	},
+	"cleanup_username": false,
+	"cleanup_full_name": false,
+	"group_role_separator": "|",
+	"group_role_map": {},
+	"group_privilege_map": { "app-xyops": ["admin"] },
+	"replace_roles": false,
+	"replace_privileges": false,
+	"admin_bootstrap": "",
+	"logout_url": "/outpost.goauthentik.io/sign_out",
+	"command": "",
+	"preset": ""
+}

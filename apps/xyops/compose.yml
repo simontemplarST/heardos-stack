@@ -1,0 +1,30 @@
+# xyOps (TRIAL 2026-10-30): job scheduler + workflows + monitoring, successor of Cronicle; next to CronMaster.
+# Jobs run on the CT 109 host through its own xySat agent (systemd xysat.service, server "runtipi", group "hearth"),
+# not in this container: since 2026-11-27 the container is unprivileged, has no host pid namespace and no local worker.
+# Sign-in: Authentik gate (proxy app xyops) + xyOps trusted-header SSO (conf/sso.json: headers trusted only from Traefik
+# ${TRAEFIK_PROXY_IP}; Traefik strips client x-authentik-* globally). SSO on = no password login. Admin = Authentik
+# group app-xyops.
+services:
+  xyops:
+    image: ghcr.io/pixlcore/xyops:v1.1.12@sha256:d42799a13003144bd804d4a5415c41528808bb6681dd31405abf1128f79c01a0   # 2026-10
+    container_name: xyops
+    hostname: xyops
+    restart: unless-stopped
+    init: true
+    environment:
+      TZ: "${TZ}"
+      XYOPS_masters: xyops
+      XYOPS_base_app_url: "https://xyops.${DOMAIN}"
+      XYOPS_xysat_local: "false"   # no worker in the conductor; jobs go to the host agent
+    volumes:
+      - ${HEARDOS_ROOT}/data/xyops/data:/opt/xyops/data
+      - ${HEARDOS_ROOT}/data/xyops/conf:/opt/xyops/conf
+      - ${HEARDOS_ROOT}/data/xyops/logs:/opt/xyops/logs
+    networks:
+      proxy: {ipv4_address: 172.29.0.20}   # fixed (static half of the /24) so the CT 109 host xySat agent can reach it as "xyops" via /etc/hosts (2026-11-27)
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: proxy
+      traefik.http.services.xyops.loadbalancer.server.port: "5522"
+networks:
+  proxy: {external: true}

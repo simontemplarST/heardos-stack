@@ -1,8 +1,7 @@
-# @id: script_1792810000003_stackupd
-# @title: Stack updates - check and apply
-# @description: check = report which container images have a newer build or a newer version; apply = pin the new version/digest in the stack through Portainer and redeploy it (same major version only), keep the updated stack file for the laptop to sync. Scheduled: check Wednesdays 07:00, apply Sundays 02:30 Central
 #!/usr/bin/env python3
-"""stack-updates.py check|apply [--stack NAME] [--at-central-hour H]
+# Lives only in xyOps (moved out of the CronMaster script library 2026-11-27). Runs on the CT 109 host (server group "hearth").
+"""xyOps event "Stack updates": field mode = check|apply, optional field stack. Scheduled by the workflow
+"Stack updates (weekly)" (check Wed 07:00, apply Sun 02:30, America/Chicago).
 
 Every stack's images are pinned (tag@sha256 after the 2026-10-19 security review), so an update is always an edit to
 the stack file. For each running container's image, the registry (Docker Hub, ghcr.io, lscr.io, quay.io; anonymous
@@ -23,17 +22,17 @@ data/stack-updates/<stack>.json so the laptop's copy (the source of truth for ps
 comments) can be brought up to date: ~/heardos-install/migration-20261016/stack-updates-sync.sh. pstack.py refuses to deploy a stack whose pins in
 Portainer are newer than the local file until that sync is done.
 
-Portainer access: stack-updates.env next to this script (PORTAINER_URL, PORTAINER_TOKEN, PORTAINER_ENDPOINT_ID).
-The crontab is UTC, so each job is scheduled at both possible UTC hours and --at-central-hour makes the wrong one a no-op."""
+Portainer access: Secret Vault "Portainer" (PORTAINER_URL, PORTAINER_TOKEN, PORTAINER_ENDPOINT_ID).
+check tags the job "updates" when something is applicable or needs a hand; that tag opens a ticket."""
 import argparse, datetime, json, os, re, ssl, subprocess, sys, time, urllib.error, urllib.parse, urllib.request, zoneinfo
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-OUT = os.path.join(os.path.dirname(HERE), "data", "stack-updates")
+OUT = "/opt/heardos/data/stack-updates"   # change records for the laptop's stack-updates-sync.sh
 ACCEPT = ", ".join(["application/vnd.oci.image.index.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json",
                     "application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json"])
+SELF_STACKS = {"xyops"}   # the stack that runs this script as an xyOps job
 FLOATING_WORDS = {"latest", "lts", "master", "main", "stable", "edge", "nightly", "dev"}
 UA = "heardos-stack-updates"
-sys.stdout.reconfigure(line_buffering=True)   # CronMaster/OliveTin read the log while it runs
+sys.stdout.reconfigure(line_buffering=True)   # xyOps shows the log live while it runs
 
 
 def sh(*cmd):
@@ -134,7 +133,7 @@ def newer_versions(current, tags):
 # ---------------------------------------------------------------- the check
 def containers():
     out = []
-    for r in sh("docker", "ps", "--format", "{{.Names}}\t{{.Label \"com.docker.compose.project\"}}\t{{.ID}}").strip().splitlines():
+    for r in sh("docker", "ps", "--format", "{" "{.Names}}\t{" "{.Label \"com.docker.compose.project\"}}\t{" "{.ID}}").strip().splitlines():
         name, stack, cid = r.split("\t")
         if not stack: continue
         insp = json.loads(sh("docker", "inspect", cid))[0]
@@ -180,16 +179,17 @@ def check(only=None, verbose=True):
         for r in sorted(results, key=lambda r: (order.get(r["state"], 9), r["stack"])):
             print(f"{r['state']:<15} {r['stack']:<{w}}  {r['image'][:70]:<70} {r['note']}")
         n = lambda s: sum(1 for r in results if r["state"] == s)
+        print(json.dumps({"xy": 1, "table": {"title": "Image updates", "header": ["state", "stack", "image", "note"],
+              "rows": [[r["state"], r["stack"], r["image"][:70], r["note"]] for r in sorted(results, key=lambda r: (order.get(r["state"], 9), r["stack"])) if r["state"] not in ("current", "skip")]}}))
+        if any(r["state"] in ("new build", "newer version", "major upgrade", "unpinned tag") for r in results):
+            print(json.dumps({"xy": 1, "push": {"tags": ["updates"]}}))
         print(f"\napplicable: {n('new build')} new builds + {n('newer version')} newer versions; by hand: {n('major upgrade')} major upgrades, {n('unpinned tag')} digest-only pins; {n('current')} current, {n('unknown')} unknown")
     return results
 
 
 # ---------------------------------------------------------------- apply through Portainer
 def portainer():
-    env = {}
-    for line in open(os.path.join(HERE, "stack-updates.env")):
-        line = line.strip()
-        if line and not line.startswith("#") and "=" in line: k, v = line.split("=", 1); env[k] = v.strip()
+    env = os.environ   # Secret Vault "Portainer"
     base, tok, ep = env["PORTAINER_URL"].rstrip("/") + "/api", env["PORTAINER_TOKEN"], env.get("PORTAINER_ENDPOINT_ID", "1")
     ctx = ssl.create_default_context(); ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE   # Portainer's own cert on the LAN address
 
@@ -205,7 +205,8 @@ def rewrite(content, changes):
     """replace `image: OLD` with `image: NEW` (the whole reference, quoted or not); returns new content + what was missed"""
     missed = []
     for old, new in changes:
-        pat = re.compile(r"(^\s*image:\s*['\"]?)" + re.escape(old) + r"(['\"]?\s*(#.*)?$)", re.M)
+        # also image: ${VAR:-old} — the default is what runs unless the stack env sets VAR
+        pat = re.compile(r"(^\s*image:\s*['\"]?(?:\$\{[A-Za-z0-9_]+:-)?)" + re.escape(old) + r"(\}?['\"]?\s*(#.*)?$)", re.M)
         content, n = pat.subn(lambda m: m.group(1) + new + m.group(2), content)
         if n == 0: missed.append(old)
     return content, missed
@@ -223,6 +224,9 @@ def apply(only=None):
     os.makedirs(OUT, exist_ok=True)
     rc = 0
     for name, changes in sorted(todo.items()):
+        if name in SELF_STACKS and not only:   # redeploying xyOps kills the xyOps job that is running this script
+            print(f"\n{name}: " + "; ".join(f"{o.split('@')[0]} -> {n.split('@')[0]}" for o, n in changes))
+            print(f"  skipped: it runs this job; update it by hand: stack-updates.py apply --stack {name} (outside xyOps)"); continue
         s = byname.get(name)
         if not s: print(f"\n{name}: not a Portainer stack, skipped"); continue
         print(f"\n{name}: " + "; ".join(f"{o.split('@')[0]} -> {n.split('@')[0]}" for o, n in changes))
@@ -243,8 +247,8 @@ def apply(only=None):
                 dig = new.split("@")[1] if "@" in new else next((d.split("@")[1] for d in json.loads(sh("docker", "image", "inspect", new.split("@")[0]))[0].get("RepoDigests", []) if d.startswith(repo + "@")), None)
                 rec.append({"old": old, "new": new.split("@")[0], "digest": dig})
             with open(os.path.join(OUT, f"{name}.json"), "w") as f: json.dump(rec, f, indent=1)
-            print(f"  deployed; changes saved for the laptop: data/stack-updates/{name}.json")
-            down = [l for l in sh("docker", "ps", "-a", "--filter", f"label=com.docker.compose.project={name}", "--format", "{{.Names}}\t{{.Status}}").splitlines() if "\tUp" not in l]
+            print(f"  deployed; changes saved for the laptop: {OUT}/{name}.json")
+            down = [l for l in sh("docker", "ps", "-a", "--filter", f"label=com.docker.compose.project={name}", "--format", "{" "{.Names}}\t{" "{.Status}}").splitlines() if "\tUp" not in l]
             if down: rc = 1; print("  NOT RUNNING after the update: " + "; ".join(down))
         except Exception as e:
             rc = 1; print(f"  FAILED {type(e).__name__}: {str(e)[:200]}")
@@ -256,11 +260,12 @@ def apply(only=None):
 
 
 if __name__ == "__main__":
+    mode = os.environ.get("mode") or "check"
+    if mode == "apply" and os.environ.get("confirm") not in ("true", "1"):
+        sys.exit("Not confirmed: tick \"I'm sure\" to apply.")
+    sys.argv[1:] = [mode] + (["--stack", os.environ["stack"].strip()] if (os.environ.get("stack") or "").strip() else [])
     ap = argparse.ArgumentParser()
     ap.add_argument("mode", choices=["check", "apply"])
     ap.add_argument("--stack", help="only this stack")
-    ap.add_argument("--at-central-hour", type=int, help="exit at once unless it is this hour in America/Chicago (for a UTC crontab)")
     a = ap.parse_args()
-    if a.at_central_hour is not None and datetime.datetime.now(zoneinfo.ZoneInfo("America/Chicago")).hour != a.at_central_hour:
-        print(f"not {a.at_central_hour}:xx Central right now; nothing to do"); sys.exit(0)
     sys.exit(apply(a.stack) if a.mode == "apply" else (0 if check(a.stack) is not None else 1))
