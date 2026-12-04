@@ -316,10 +316,13 @@ print(json.dumps({"data": f"{root}/data/opencloud", "stack": f"{root}/stacks/ope
 PY
     { base_env; printf 'OPENCLOUD_ADMIN_PASSWORD=%s\n' "$(secret OPENCLOUD_ADMIN_PASSWORD 32)"; } > "$d/.env" ;;
   blog)
-    # public static site at https://$DOMAIN from Listmonk's public archive; generator + nginx config from apps/blog
-    install -d "$HEARDOS_ROOT/data/blog"/{app,site}; install -m 644 "$HERE/../apps/blog"/{gen.py,nginx.conf,style.css} "$HEARDOS_ROOT/data/blog/app/"
+    # public static site at https://$DOMAIN: from Listmonk's public archive (default), or, with BLOG_GIT_REPO in the plan,
+    # pulled from a git branch a CI job renders into (sync mode); scripts + nginx config from apps/blog
+    install -d "$HEARDOS_ROOT/data/blog"/{app,site}; install -m 644 "$HERE/../apps/blog"/{gen.py,sync.py,nginx.conf,style.css} "$HEARDOS_ROOT/data/blog/app/"
     chown -R 65534:65534 "$HEARDOS_ROOT/data/blog/site"
-    { base_env; printf 'BLOG_TITLE=%s\n' "${BLOG_TITLE:-$DOMAIN}"; } > "$d/.env" ;;
+    { base_env; printf 'BLOG_TITLE=%s\n' "${BLOG_TITLE:-$DOMAIN}"
+      [ -z "${BLOG_GIT_REPO:-}" ] || printf 'BLOG_MODE=sync\nBLOG_GIT_API=%s\nBLOG_GIT_REPO=%s\nBLOG_GIT_BRANCH=%s\n' "${BLOG_GIT_API:?BLOG_GIT_REPO needs BLOG_GIT_API}" "$BLOG_GIT_REPO" "${BLOG_GIT_BRANCH:-public}"
+    } > "$d/.env" ;;
   open-webui)
     pub="https://chat.$DOMAIN"; oidc chat "Chat (Open WebUI)" "$pub/" "$pub/oauth/oidc/callback" "--users=$ADMIN_USER"
     install -d "$HEARDOS_ROOT/data/open-webui"

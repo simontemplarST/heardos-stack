@@ -1,6 +1,9 @@
-# The family's public blog at the apex of the domain (https://${DOMAIN}): a static site rebuilt every 5 minutes from
-# Listmonk's public archive (campaigns that were sent with "Publish to public archive" ticked). Public, no sign-in.
-# The generator and nginx config come from apps/blog (50-app.sh copies them to ${HEARDOS_ROOT}/data/blog/app).
+# The family's public blog at the apex of the domain (https://${DOMAIN}). Public, no sign-in. Two modes (BLOG_MODE):
+#   gen  (default) a static site rebuilt every 5 minutes from Listmonk's public archive (campaigns sent with
+#        "Publish to public archive" ticked);
+#   sync a site built elsewhere (e.g. Hugo in CI) and pushed to a git branch: blog-builder pulls BLOG_GIT_BRANCH of
+#        BLOG_GIT_REPO from the Gitea API (BLOG_GIT_API) every minute.
+# The scripts and nginx config come from apps/blog (50-app.sh copies them to ${HEARDOS_ROOT}/data/blog/app).
 services:
   blog:
     image: nginx@sha256:5616878291a2eed594aee8db4dade5878cf7edcb475e59193904b198d9b830de   # 1.29.8-alpine
@@ -22,13 +25,17 @@ services:
     container_name: blog-builder
     restart: unless-stopped
     user: "65534:65534"
-    command: [sh, -c, "while :; do python /app/gen.py; sleep 300; done"]
+    command: [sh, -c, 'if [ "$$BLOG_MODE" = sync ]; then n=60; else n=300; fi; while :; do python /app/$$BLOG_MODE.py; sleep $$n; done']
     environment:
       FEED: http://listmonk:9000/archive.xml
       OUT: /site
       SITE_URL: "https://${DOMAIN}"
       SITE_TITLE: "${BLOG_TITLE}"
       SUBSCRIBE_URL: "https://news.${DOMAIN}/subscription/form"
+      BLOG_MODE: "${BLOG_MODE:-gen}"
+      BLOG_GIT_API: "${BLOG_GIT_API:-}"
+      BLOG_GIT_REPO: "${BLOG_GIT_REPO:-}"
+      BLOG_GIT_BRANCH: "${BLOG_GIT_BRANCH:-public}"
       PYTHONUNBUFFERED: "1"
     volumes:
       - ${HEARDOS_ROOT}/data/blog/app:/app:ro
